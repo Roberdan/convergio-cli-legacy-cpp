@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from .config import get_settings
-from .models import CostSummary, CostForecast, HealthCheck
+from .models import CostSummary, CostForecast, CostDrilldown, HealthCheck
 from .azure_costs import AzureCostService
 
 
@@ -73,5 +73,23 @@ async def get_current_month_costs():
 
     try:
         return await app.state.cost_service.get_cost_summary(days_in_month)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/v1/costs/drilldown", response_model=CostDrilldown)
+async def get_cost_drilldown(days: int = Query(default=30, ge=1, le=365)):
+    """
+    Get detailed Azure cost breakdown with meter-level granularity.
+
+    Returns:
+    - Full breakdown by service and meter
+    - AI model usage breakdown (voice vs text, by model)
+    - Auto-generated cost insights and recommendations
+
+    - **days**: Number of days to look back (1-365, default: 30)
+    """
+    try:
+        return await app.state.cost_service.get_cost_drilldown(days)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

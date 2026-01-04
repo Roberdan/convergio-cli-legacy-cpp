@@ -3,7 +3,10 @@ import httpx
 import asyncio
 from azure.identity import ClientSecretCredential, AzureCliCredential
 from .config import get_settings
-from .models import CostByService, DailyCost, CostSummary, CostForecast
+from .models import (
+    CostByService, DailyCost, CostSummary, CostForecast,
+    CostDrilldown, ServiceDrilldown, MeterDetail, ModelUsage
+)
 
 
 class CostCache:
@@ -192,3 +195,213 @@ class AzureCostService:
         )
         self._cache.set(cache_key, forecast)
         return forecast
+
+    async def get_cost_drilldown(self, days: int = 30) -> CostDrilldown:
+        """Get detailed cost breakdown with meter-level granularity."""
+        cache_key = f"drilldown_{days}"
+        cached = self._cache.get(cache_key)
+        if cached:
+            return cached
+
+        end_date = date.today()
+        start_date = end_date - timedelta(days=days)
+
+        # Query with full detail
+        query = {
+            "type": "ActualCost",
+            "timeframe": "Custom",
+            "timePeriod": {
+                "from": start_date.isoformat(),
+                "to": end_date.isoformat(),
+            },
+            "dataset": {
+                "granularity": "None",
+                "aggregation": {"totalCost": {"name": "Cost", "function": "Sum"}},
+                "grouping": [
+                    {"type": "Dimension", "name": "ServiceName"},
+                    {"type": "Dimension", "name": "MeterCategory"},
+                    {"type": "Dimension", "name": "MeterSubcategory"},
+                    {"type": "Dimension", "name": "Meter"},
+                    {"type": "Dimension", "name": "ResourceId"},
+                ],
+            },
+        }
+        result = await self._query_costs(query)
+        rows = result.get("properties", {}).get("rows", [])
+
+        # Group by service
+        services_dict: dict[str, list[MeterDetail]] = {}
+        ai_meters: list[tuple[str, str, float]] = []  # (meter, subcategory, cost)
+        total_cost = 0.0
+
+        for row in rows:
+            cost = float(row[0]) if row[0] else 0.0
+            if cost < 0.001:
+                continue
+
+            service = row[1] or "Unknown"
+            meter_cat = row[2] or ""
+            meter_sub = row[3] or ""
+            meter = row[4] or ""
+            resource_id = row[5] or ""
+            resource_name = resource_id.split("/")[-1] if resource_id else None
+            currency = row[6] if len(row) > 6 else "USD"
+
+            total_cost += cost
+
+            meter_detail = MeterDetail(
+                meter_name=meter,
+                meter_category=meter_cat,
+                meter_subcategory=meter_sub,
+                cost=round(cost, 4),
+                currency=currency,
+                resource_name=resource_name,
+                resource_id=resource_id if resource_id else None,
+            )
+
+            if service not in services_dict:
+                services_dict[service] = []
+            services_dict[service].append(meter_detail)
+
+            # Track AI/OpenAI meters for model breakdown
+            if "Foundry" in service or "OpenAI" in service:
+                ai_meters.append((meter, meter_sub, cost))
+
+        # Build service drilldowns
+        services = []
+        for service_name, meters in services_dict.items():
+            service_total = sum(m.cost for m in meters)
+            meters_sorted = sorted(meters, key=lambda x: x.cost, reverse=True)
+            services.append(
+                ServiceDrilldown(
+                    service_name=service_name,
+                    total_cost=round(service_total, 2),
+                    meters=meters_sorted,
+                )
+            )
+        services.sort(key=lambda x: x.total_cost, reverse=True)
+
+        # Parse AI model usage
+        ai_models = self._parse_ai_models(ai_meters)
+
+        # Generate insights
+        insights = self._generate_insights(services, ai_models, total_cost)
+
+        result = CostDrilldown(
+            subscription_id=self.subscription_id,
+            subscription_name="virtual-bpm-prod",
+            period_start=start_date,
+            period_end=end_date,
+            total_cost=round(total_cost, 2),
+            services=services,
+            ai_models=ai_models,
+            insights=insights,
+        )
+        self._cache.set(cache_key, result)
+        return result
+
+    def _parse_ai_models(self, ai_meters: list[tuple[str, str, float]]) -> list[ModelUsage]:
+        """Parse AI meter names to identify specific models and usage types."""
+        models = []
+        total_ai = sum(m[2] for m in ai_meters)
+        if total_ai == 0:
+            return models
+
+        # Model name patterns
+        model_mapping = {
+            "gpt rt aud": ("gpt-4o-realtime", "audio"),
+            "gpt rt txt": ("gpt-4o-realtime", "text"),
+            "gpt-4o-mini": ("gpt-4o-mini", "text"),
+            "gpt-4o": ("gpt-4o", "text"),
+            "gpt-35": ("gpt-3.5-turbo", "text"),
+        }
+
+        for meter, subcategory, cost in ai_meters:
+            meter_lower = meter.lower()
+
+            # Determine model and type
+            model_name = "unknown"
+            model_type = "text"
+
+            for pattern, (name, mtype) in model_mapping.items():
+                if pattern.lower() in meter_lower:
+                    model_name = name
+                    model_type = mtype
+                    break
+
+            # Refine type based on meter name
+            if "outp" in meter_lower:
+                model_type = f"{model_type}_output"
+            elif "inp" in meter_lower:
+                if "cchd" in meter_lower or "cached" in meter_lower:
+                    model_type = f"{model_type}_cached_input"
+                else:
+                    model_type = f"{model_type}_input"
+
+            # Audio specifics
+            if "aud" in meter_lower:
+                if "outp" in meter_lower:
+                    model_type = "audio_output"
+                elif "cchd" in meter_lower:
+                    model_type = "audio_cached_input"
+                else:
+                    model_type = "audio_input"
+
+            models.append(
+                ModelUsage(
+                    model_name=model_name,
+                    model_type=model_type,
+                    cost=round(cost, 4),
+                    percentage_of_ai=round((cost / total_ai) * 100, 1),
+                )
+            )
+
+        models.sort(key=lambda x: x.cost, reverse=True)
+        return models
+
+    def _generate_insights(
+        self, services: list[ServiceDrilldown], ai_models: list[ModelUsage], total: float
+    ) -> list[str]:
+        """Generate actionable cost insights."""
+        insights = []
+
+        if total == 0:
+            return ["No costs recorded for this period."]
+
+        # Find top service
+        if services:
+            top_service = services[0]
+            pct = (top_service.total_cost / total) * 100
+            insights.append(
+                f"{top_service.service_name} is {pct:.0f}% of total costs (${top_service.total_cost:.2f})"
+            )
+
+        # AI-specific insights
+        if ai_models:
+            total_ai = sum(m.cost for m in ai_models)
+            ai_pct = (total_ai / total) * 100
+
+            # Voice vs text
+            voice_cost = sum(m.cost for m in ai_models if "audio" in m.model_type)
+            text_cost = sum(m.cost for m in ai_models if "text" in m.model_type and "audio" not in m.model_type)
+
+            if voice_cost > 0:
+                voice_pct = (voice_cost / total_ai) * 100
+                insights.append(
+                    f"Voice/Realtime API: ${voice_cost:.2f} ({voice_pct:.0f}% of AI costs)"
+                )
+                if voice_pct > 80:
+                    insights.append(
+                        "Consider gpt-4o-realtime-mini for 80-90% voice cost savings"
+                    )
+
+            if text_cost > 0:
+                text_pct = (text_cost / total_ai) * 100
+                insights.append(f"Text API: ${text_cost:.2f} ({text_pct:.0f}% of AI costs)")
+
+            # Cache effectiveness
+            cached_cost = sum(m.cost for m in ai_models if "cached" in m.model_type)
+            if cached_cost > 0:
+                insights.append(f"Prompt caching active: ${cached_cost:.2f} in cached requests")
+
+        return insights
