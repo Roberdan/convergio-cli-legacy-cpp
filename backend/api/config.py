@@ -7,7 +7,8 @@ class Settings(BaseSettings):
     azure_tenant_id: str | None = None
     azure_client_id: str | None = None
     azure_client_secret: str | None = None
-    azure_subscription_id: str = "REDACTED_SUBSCRIPTION_ID"
+    azure_subscription_id: str  # Required - from AZURE_SUBSCRIPTION_ID env var
+    azure_subscription_name: str = "Azure Subscription"  # Optional display name
 
     # API settings
     api_title: str = "Convergio Cost API"

@@ -71,3 +71,8 @@ BrutalReportConvergio.md
 BrutalReportCursor.md
 BrutalReportGPT.md
 EduWebReleasePlanDec28GPT.md
+
+# Environment files
+.env
+.env.*
+!.env.example

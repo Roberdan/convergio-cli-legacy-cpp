@@ -150,7 +150,7 @@ class AzureCostService:
 
         result = CostSummary(
             subscription_id=self.subscription_id,
-            subscription_name="virtual-bpm-prod",
+            subscription_name=get_settings().azure_subscription_name,
             period_start=start_date,
             period_end=end_date,
             total_cost=total_cost,
@@ -289,7 +289,7 @@ class AzureCostService:
 
         result = CostDrilldown(
             subscription_id=self.subscription_id,
-            subscription_name="virtual-bpm-prod",
+            subscription_name=get_settings().azure_subscription_name,
             period_start=start_date,
             period_end=end_date,
             total_cost=round(total_cost, 2),
